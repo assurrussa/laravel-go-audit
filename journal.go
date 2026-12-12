@@ -36,6 +36,16 @@ const (
 	Viewed   = "record.viewed"
 )
 
+const (
+	colKind     = "kind"
+	colResource = "resource"
+	colAction   = "action"
+	colSource   = "source"
+	colOutcome  = "outcome"
+	colGroupID  = "group_id"
+	colRevision = "revision"
+)
+
 var (
 	ErrForbidden   = errors.New("audit: access denied")
 	ErrNotFound    = errors.New("audit: entry not found")
@@ -94,7 +104,9 @@ func (j *Journal) Migrations() []db.Migration {
 	return []db.Migration{
 		table("01", j.events, func(t *schema.Blueprint) {
 			t.ID()
-			for _, name := range []string{"kind", "resource", "action", "source", "outcome", "group_id", "revision", "actor_namespace", "actor_kind"} {
+			for _, name := range []string{
+				colKind, colResource, colAction, colSource, colOutcome, colGroupID, colRevision, "actor_namespace", "actor_kind",
+			} {
 				t.String(name)
 			}
 			t.Text("record_id")
@@ -108,7 +120,7 @@ func (j *Journal) Migrations() []db.Migration {
 			t.LongText("metadata")
 			t.Index("subject_key", "id")
 			t.Index("created_at", "id")
-			t.Index("group_id", "id")
+			t.Index(colGroupID, "id")
 		}),
 		table("02", j.versions, func(t *schema.Blueprint) {
 			t.BigInteger("event_id").Primary()
@@ -173,7 +185,9 @@ func (j *Journal) identify(ctx context.Context, e *Entry) error {
 		!validText(e.Actor.Subject) || !validText(e.Scope) || !validText(e.RecordID) {
 		return fmt.Errorf("%w: identifier exceeds storage limit", ErrInvalid)
 	}
-	for _, value := range []string{e.Actor.Namespace, e.Actor.Kind, e.Kind, e.Resource, e.Source, e.Outcome, e.Action, e.Revision, e.GroupID} {
+	for _, value := range []string{
+		e.Actor.Namespace, e.Actor.Kind, e.Kind, e.Resource, e.Source, e.Outcome, e.Action, e.Revision, e.GroupID,
+	} {
 		if len(value) > 255 || !validText(value) {
 			return fmt.Errorf("%w: invalid event header", ErrInvalid)
 		}
@@ -182,7 +196,8 @@ func (j *Journal) identify(ctx context.Context, e *Entry) error {
 }
 
 func (j *Journal) latest(ctx context.Context, s SubjectRef, lock bool, missing string) (string, error) {
-	q := db.Table(j.events).Select("kind", "lifecycle").WhereEq("subject_key", s.key()).WhereEq("is_change", true).OrderByDesc("id").Limit(1)
+	q := db.Table(j.events).Select(colKind, "lifecycle").WhereEq("subject_key", s.key()).
+		WhereEq("is_change", true).OrderByDesc("id").Limit(1)
 	if lock {
 		q = q.LockForUpdate()
 	}
@@ -191,7 +206,8 @@ func (j *Journal) latest(ctx context.Context, s SubjectRef, lock bool, missing s
 		// Auditing can be enabled for existing records before their first
 		// tracked write. Keep activity on that record, even after pruning
 		// an older change marker. Concurrent first activities agree on a key.
-		prior, readErr := db.Table(j.events).Select("lifecycle").WhereEq("subject_key", s.key()).OrderByDesc("id").Limit(1).Get[struct{ Lifecycle string }](ctx)
+		prior, readErr := db.Table(j.events).Select("lifecycle").WhereEq("subject_key", s.key()).
+			OrderByDesc("id").Limit(1).Get[struct{ Lifecycle string }](ctx)
 		if readErr != nil {
 			return "", readErr
 		}
@@ -260,6 +276,37 @@ func maskFields(values map[string]any, keys []string) map[string]any {
 	return result
 }
 
+// Project and encode the entire snapshot before inserting its event header.
+func versionValues(e Entry) (db.Values, error) {
+	for _, key := range e.Masked {
+		if key == "" || !validText(key) {
+			return nil, fmt.Errorf("%w: invalid mask key", ErrInvalid)
+		}
+	}
+	before := maskFields(e.Before, e.Masked)
+	after := maskFields(e.After, e.Masked)
+	if !snapshot(before, 0) || !snapshot(after, 0) {
+		return nil, fmt.Errorf("%w: invalid snapshot key or projected value", ErrInvalid)
+	}
+	maskedJSON, err := json.Marshal(e.Masked)
+	if err != nil {
+		return nil, err
+	}
+	beforeJSON, err := json.Marshal(before)
+	if err != nil {
+		return nil, err
+	}
+	afterJSON, err := json.Marshal(after)
+	if err != nil {
+		return nil, err
+	}
+	return db.Values{
+		"before_values": string(beforeJSON),
+		"after_values":  string(afterJSON),
+		"masked_keys":   string(maskedJSON),
+	}, nil
+}
+
 // Append inserts a single trusted event. Versioned writes and record mutations
 // must run in the same transaction as the caller's locked business write.
 // Always return an Append error from that transaction.
@@ -291,25 +338,10 @@ func (j *Journal) Append(ctx context.Context, e Entry) error {
 	if err != nil {
 		return err
 	}
-	var before, after, masked []byte
+	var version db.Values
 	if versioned {
-		for _, key := range e.Masked {
-			if key == "" || !validText(key) {
-				return fmt.Errorf("%w: invalid mask key", ErrInvalid)
-			}
-		}
-		e.Before = maskFields(e.Before, e.Masked)
-		e.After = maskFields(e.After, e.Masked)
-		if masked, err = json.Marshal(e.Masked); err != nil {
-			return err
-		}
-		if !snapshot(e.Before, 0) || !snapshot(e.After, 0) {
-			return fmt.Errorf("%w: invalid snapshot key or projected value", ErrInvalid)
-		}
-		if before, err = json.Marshal(e.Before); err != nil {
-			return err
-		}
-		if after, err = json.Marshal(e.After); err != nil {
+		version, err = versionValues(e)
+		if err != nil {
 			return err
 		}
 	}
@@ -325,15 +357,16 @@ func (j *Journal) Append(ctx context.Context, e Entry) error {
 		lifecycle = rand.Text()
 	}
 	id, err := db.Table(j.events).InsertGetID(ctx, db.Values{
-		"kind": e.Kind, "resource": e.Resource, "record_id": e.RecordID,
+		colKind: e.Kind, colResource: e.Resource, "record_id": e.RecordID,
 		"actor_namespace": e.Actor.Namespace, "actor_subject": e.Actor.Subject, "actor_kind": e.Actor.Kind,
-		"action": e.Action, "source": e.Source, "outcome": e.Outcome,
-		"group_id": e.GroupID, "scope": e.Scope, "revision": e.Revision,
+		colAction: e.Action, colSource: e.Source, colOutcome: e.Outcome,
+		colGroupID: e.GroupID, "scope": e.Scope, colRevision: e.Revision,
 		"subject_key": s.key(), "lifecycle": lifecycle,
 		"created_at": time.Now().UTC().UnixMicro(), "is_change": change, "has_version": versioned, "metadata": string(metadata),
 	})
 	if err != nil || !versioned {
 		return err
 	}
-	return db.Table(j.versions).Insert(ctx, db.Values{"event_id": id, "before_values": string(before), "after_values": string(after), "masked_keys": string(masked)})
+	version["event_id"] = id
+	return db.Table(j.versions).Insert(ctx, version)
 }

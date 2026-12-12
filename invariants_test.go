@@ -8,7 +8,7 @@ import (
 
 	"go.laravel.com/db"
 
-	"github.com/assurrussa/laravel-go-audit"
+	audit "github.com/assurrussa/laravel-go-audit"
 )
 
 // A delete followed by creation can commit while the application is deciding
@@ -142,7 +142,10 @@ func TestMaskBoundaries(t *testing.T) {
 		{"items": []any{map[string]any{"phone\xff": "private"}}},
 	} {
 		err := db.Transaction(ctx, func(tx context.Context) error {
-			return j.Append(tx, audit.Entry{Kind: audit.Created, Resource: "orders", RecordID: "7", After: fields, Masked: []string{"phone\ufffd"}})
+			return j.Append(tx, audit.Entry{
+				Kind: audit.Created, Resource: "orders", RecordID: "7",
+				After: fields, Masked: []string{"phone\ufffd"},
+			})
 		})
 		if !errors.Is(err, audit.ErrInvalid) {
 			t.Fatalf("ambiguous snapshot key: %v", err)
@@ -173,9 +176,14 @@ func TestFractionalMicrosecondBounds(t *testing.T) {
 func checkExactFilters(t *testing.T, ctx context.Context, j *audit.Journal) {
 	t.Helper()
 	for _, f := range []audit.Filter{
-		{Kind: "RECORD.UPDATED"}, {Source: "API"}, {Outcome: "SUCCESS"},
-		{Action: "REPRICE"}, {GroupID: "BATCH"}, {Actor: "USERS/15"},
-		{Scope: "SHOP/1"}, {Resource: "ORDERS"},
+		{Kind: "RECORD.UPDATED"},
+		{Source: "API"},
+		{Outcome: "SUCCESS"},
+		{Action: "REPRICE"},
+		{GroupID: "BATCH"},
+		{Actor: "USERS/15"},
+		{Scope: "SHOP/1"},
+		{Resource: "ORDERS"},
 	} {
 		p, err := j.List(ctx, f)
 		check(t, err)

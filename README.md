@@ -85,6 +85,8 @@ Retention defaults to unlimited. A trusted maintenance command can set `Config.R
 
 ## Verification
 
-Run `make check` for race tests, an isolated consumer, vet, lint and formatting. The consumer requires Python 3 and the ordinary dependency cache populated by the preceding Go tests. It builds a temporary module archive, installs it through a local Go proxy in a clean module without replacements and verifies the standalone example. Its candidate version is local to the test.
+Use golangci-lint v2.15.0 or run `make lint-install` to install that version under the local `.cache` directory. Run `make fmt` to format Go files and `make lint` to validate the configuration and check all packages, including tests and the standalone example.
+
+Run `make check` for formatting checks, lint, vet, race tests and an isolated consumer. The consumer requires Python 3 and the ordinary dependency cache populated by the preceding Go tests. It builds a temporary module archive, installs it through a local Go proxy in a clean module without replacements and verifies the standalone example. Its candidate version is local to the test.
 
 SQLite runs by default. Set `AUDIT_POSTGRES_URL` and `AUDIT_MYSQL_URL` to disposable databases for both SQL suites. Each run creates test tables with unique prefixes and uses the normal Laravel migration ledger.

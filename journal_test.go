@@ -16,7 +16,7 @@ import (
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
 
-	"github.com/assurrussa/laravel-go-audit"
+	audit "github.com/assurrussa/laravel-go-audit"
 )
 
 type order struct {
@@ -86,7 +86,9 @@ func TestStorage(t *testing.T) {
 		name, env string
 		driver    db.Driver
 	}{
-		{"SQLite", "", sqlite.Driver}, {"PostgreSQL", "AUDIT_POSTGRES_URL", postgres.Driver}, {"MySQL", "AUDIT_MYSQL_URL", mysql.Driver},
+		{"SQLite", "", sqlite.Driver},
+		{"PostgreSQL", "AUDIT_POSTGRES_URL", postgres.Driver},
+		{"MySQL", "AUDIT_MYSQL_URL", mysql.Driver},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dsn := os.Getenv(test.env)
@@ -98,76 +100,88 @@ func TestStorage(t *testing.T) {
 			ctx, j, c := fixture(t, test.driver, dsn)
 			checkPruneHonorsSubjectOrder(t, ctx, j, c)
 			checkLongIDsAndMasking(t, ctx, j, c)
-			records := audit.Track[order]("orders").Fields("price", "phone").Mask("phone").
-				Scope(func(o order) string { return o.Tenant }).Source(audit.API)
-			o := order{7, 9007199254740993, "555-0155", "secret!", "shop/1", 1}
-			changed := o
-			changed.Price++
-			changed.Revision++
-			subject := audit.Subject("orders", "7")
-			if err := records.Create(ctx, j, o); !errors.Is(err, audit.ErrTransaction) {
-				t.Fatalf("nontransactional create: %v", err)
-			}
-			check(t, db.Transaction(ctx, func(tx context.Context) error {
-				if err := records.Create(tx, j, o); err != nil {
-					return err
-				}
-				if err := records.Record(tx, j, o, o); err != nil {
-					return err
-				}
-				return records.Group("batch").Action("reprice").Record(tx, j, o, changed)
-			}))
-			page, err := j.History(ctx, subject)
-			check(t, err)
-			if len(page.Entries) != 2 {
-				t.Fatalf("history: %+v", page)
-			}
-			e := page.Entries[0]
-			if e.Before["price"] != json.Number("9007199254740993") || e.After["price"] != json.Number("9007199254740994") ||
-				e.Revision != "2" || e.Action != "reprice" || e.Actor.Namespace != "users" || e.Actor.Subject != "15" || e.Scope != "shop/1" || e.GroupID != "batch" ||
-				!e.HasVersion || e.After["phone"] != "***" || len(e.Masked) != 1 || e.Masked[0] != "phone" || e.CreatedAt.Location() != time.UTC {
-				t.Fatalf("event: %+v", e)
-			}
-			raw, err := db.Table(c.Prefix + "versions").Get[struct {
-				EventID                               int64
-				BeforeValues, AfterValues, MaskedKeys string
-			}](ctx)
-			check(t, err)
-			for _, r := range raw {
-				s := r.BeforeValues + r.AfterValues
-				if strings.Contains(s, "secret") || strings.Contains(s, "555-0155") || strings.Contains(s, "password") {
-					t.Fatal("private field in persisted payload")
-				}
-			}
-			page, err = j.List(ctx, audit.Filter{
-				GroupID: "batch", Actor: "users/15", Scope: "shop/1", Resource: "orders", RecordID: "7",
-				Source: audit.API, Outcome: audit.Success, From: e.CreatedAt, Until: e.CreatedAt.Add(time.Hour),
-			})
-			check(t, err)
-			if len(page.Entries) != 1 || page.Entries[0].Before != nil || !page.Entries[0].HasVersion {
-				t.Fatalf("headers: %+v", page)
-			}
-			checkExactFilters(t, ctx, j)
-			check(t, db.Transaction(ctx, func(tx context.Context) error { return records.Delete(tx, j, changed) }))
-			if _, err := j.Find(ctx, subject, e.ID); !errors.Is(err, audit.ErrNotFound) {
-				t.Fatalf("deleted record: %v", err)
-			}
-			check(t, db.Transaction(ctx, func(tx context.Context) error { return records.Create(tx, j, o) }))
-			page, err = j.History(ctx, subject)
-			check(t, err)
-			if len(page.Entries) != 1 || page.Entries[0].Lifecycle == e.Lifecycle {
-				t.Fatal("reused ID merged two lifetimes")
-			}
-			active, err := j.IsCurrent(ctx, e)
-			check(t, err)
-			if active {
-				t.Fatal("old lifetime active")
-			}
-			if _, err := j.Find(ctx, subject, e.ID); !errors.Is(err, audit.ErrNotFound) {
-				t.Fatalf("older lifetime: %v", err)
-			}
+			checkOrderLifecycle(t, ctx, j, c)
 		})
 	}
+}
+
+func checkOrderLifecycle(t *testing.T, ctx context.Context, j *audit.Journal, c audit.Config) {
+	t.Helper()
+	records := audit.Track[order]("orders").Fields("price", "phone").Mask("phone").
+		Scope(func(o order) string { return o.Tenant }).Source(audit.API)
+	o := order{7, 9007199254740993, "555-0155", "secret!", "shop/1", 1}
+	changed := o
+	changed.Price++
+	changed.Revision++
+	subject := audit.Subject("orders", "7")
+	if err := records.Create(ctx, j, o); !errors.Is(err, audit.ErrTransaction) {
+		t.Fatalf("nontransactional create: %v", err)
+	}
+	check(t, db.Transaction(ctx, func(tx context.Context) error {
+		if err := records.Create(tx, j, o); err != nil {
+			return err
+		}
+		if err := records.Record(tx, j, o, o); err != nil {
+			return err
+		}
+		return records.Group("batch").Action("reprice").Record(tx, j, o, changed)
+	}))
+	page, err := j.History(ctx, subject)
+	check(t, err)
+	if len(page.Entries) != 2 {
+		t.Fatalf("history: %+v", page)
+	}
+	e := page.Entries[0]
+	checkRepricingEvent(t, ctx, j, c, e)
+
+	check(t, db.Transaction(ctx, func(tx context.Context) error { return records.Delete(tx, j, changed) }))
+	if _, err := j.Find(ctx, subject, e.ID); !errors.Is(err, audit.ErrNotFound) {
+		t.Fatalf("deleted record: %v", err)
+	}
+	check(t, db.Transaction(ctx, func(tx context.Context) error { return records.Create(tx, j, o) }))
+	page, err = j.History(ctx, subject)
+	check(t, err)
+	if len(page.Entries) != 1 || page.Entries[0].Lifecycle == e.Lifecycle {
+		t.Fatal("reused ID merged two lifetimes")
+	}
+	active, err := j.IsCurrent(ctx, e)
+	check(t, err)
+	if active {
+		t.Fatal("old lifetime active")
+	}
+	if _, err := j.Find(ctx, subject, e.ID); !errors.Is(err, audit.ErrNotFound) {
+		t.Fatalf("older lifetime: %v", err)
+	}
+}
+
+func checkRepricingEvent(t *testing.T, ctx context.Context, j *audit.Journal, c audit.Config, e audit.Entry) {
+	t.Helper()
+	if e.Before["price"] != json.Number("9007199254740993") || e.After["price"] != json.Number("9007199254740994") ||
+		e.Revision != "2" || e.Action != "reprice" || e.Actor.Namespace != "users" || e.Actor.Subject != "15" ||
+		e.Scope != "shop/1" || e.GroupID != "batch" || e.CreatedAt.Location() != time.UTC ||
+		!e.HasVersion || e.After["phone"] != "***" || len(e.Masked) != 1 || e.Masked[0] != "phone" {
+		t.Fatalf("event: %+v", e)
+	}
+	raw, err := db.Table(c.Prefix + "versions").Get[struct {
+		EventID                               int64
+		BeforeValues, AfterValues, MaskedKeys string
+	}](ctx)
+	check(t, err)
+	for _, r := range raw {
+		s := r.BeforeValues + r.AfterValues
+		if strings.Contains(s, "secret") || strings.Contains(s, "555-0155") || strings.Contains(s, "password") {
+			t.Fatal("private field in persisted payload")
+		}
+	}
+	page, err := j.List(ctx, audit.Filter{
+		GroupID: "batch", Actor: "users/15", Scope: "shop/1", Resource: "orders", RecordID: "7",
+		Source: audit.API, Outcome: audit.Success, From: e.CreatedAt, Until: e.CreatedAt.Add(time.Hour),
+	})
+	check(t, err)
+	if len(page.Entries) != 1 || page.Entries[0].Before != nil || !page.Entries[0].HasVersion {
+		t.Fatalf("headers: %+v", page)
+	}
+	checkExactFilters(t, ctx, j)
 }
 
 func TestTransactionFailures(t *testing.T) {
@@ -392,23 +406,30 @@ func checkLongIDsAndMasking(t *testing.T, ctx context.Context, j *audit.Journal,
 	previous := map[string]any{"phone": "private-before", "label": "***"}
 	saved := map[string]any{"phone": "private-after", "label": "***"}
 	err := db.Transaction(ctx, func(tx context.Context) error {
-		return j.Append(tx, audit.Entry{Kind: audit.Updated, Resource: "long_ids", RecordID: recordID, Actor: actor, Scope: scope, Before: previous, After: saved, Masked: []string{"phone"}})
+		return j.Append(tx, audit.Entry{
+			Kind: audit.Updated, Resource: "long_ids", RecordID: recordID, Actor: actor, Scope: scope,
+			Before: previous, After: saved, Masked: []string{"phone"},
+		})
 	})
 	check(t, err)
 	if previous["phone"] != "private-before" || saved["phone"] != "private-after" {
 		t.Fatal("mask changed the input maps")
 	}
-	p, err := j.List(ctx, audit.Filter{Resource: "long_ids", RecordID: recordID, Scope: scope, Actor: "external/" + actor.Subject, Current: true})
+	p, err := j.List(ctx, audit.Filter{
+		Resource: "long_ids", RecordID: recordID, Scope: scope, Actor: "external/" + actor.Subject, Current: true,
+	})
 	check(t, err)
 	if len(p.Entries) != 1 || p.Entries[0].Actor != actor || p.Entries[0].Scope != scope || p.Entries[0].RecordID != recordID {
 		t.Fatal("long actor, scope or record ID was truncated")
 	}
 	e, err := j.Find(ctx, audit.Subject("long_ids", recordID), p.Entries[0].ID)
 	check(t, err)
-	if len(e.Masked) != 1 || e.Masked[0] != "phone" || e.Before["phone"] != "***" || e.After["phone"] != "***" || e.After["label"] != "***" {
+	if len(e.Masked) != 1 || e.Masked[0] != "phone" ||
+		e.Before["phone"] != "***" || e.After["phone"] != "***" || e.After["label"] != "***" {
 		t.Fatal("missing redaction or literal value lost")
 	}
-	row, err := db.Table(c.Prefix+"versions").Select("before_values", "after_values").WhereEq("event_id", e.ID).First[struct{ BeforeValues, AfterValues string }](ctx)
+	row, err := db.Table(c.Prefix+"versions").Select("before_values", "after_values").
+		WhereEq("event_id", e.ID).First[struct{ BeforeValues, AfterValues string }](ctx)
 	check(t, err)
 	if strings.Contains(row.BeforeValues+row.AfterValues, "private-") {
 		t.Fatal("unredacted data stored")

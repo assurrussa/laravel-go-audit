@@ -81,20 +81,20 @@ func ceilMicro(t time.Time) int64 {
 }
 
 func (j *Journal) headers(f Filter, lifecycle string, id int64) *db.Query {
-	q := db.Table(j.events).Select("id", "created_at", "kind", "resource", "record_id", "actor_namespace",
-		"actor_subject", "actor_kind", "action", "source", "outcome", "group_id", "scope", "revision",
+	q := db.Table(j.events).Select("id", "created_at", colKind, colResource, "record_id", "actor_namespace",
+		"actor_subject", "actor_kind", colAction, colSource, colOutcome, colGroupID, "scope", colRevision,
 		"lifecycle", "has_version", "metadata").OrderByDesc("id")
 	if f.Resource != "" && f.RecordID != "" {
 		q = q.WhereEq("subject_key", Subject(f.Resource, f.RecordID).key())
 	}
 	for _, condition := range []struct{ k, v string }{
-		{"resource", f.Resource},
+		{colResource, f.Resource},
 		{"record_id", f.RecordID},
-		{"kind", f.Kind},
-		{"action", f.Action},
-		{"source", f.Source},
-		{"outcome", f.Outcome},
-		{"group_id", f.GroupID},
+		{colKind, f.Kind},
+		{colAction, f.Action},
+		{colSource, f.Source},
+		{colOutcome, f.Outcome},
+		{colGroupID, f.GroupID},
 		{"scope", f.Scope},
 		{"lifecycle", lifecycle},
 	} {
@@ -174,16 +174,9 @@ func (j *Journal) read(ctx context.Context, f Filter, id int64) (Page, error) {
 	if f.Limit == 0 {
 		f.Limit = 20
 	}
-	if f.Limit < 1 || f.Limit > 100 || f.Cursor < 0 || (!f.Until.IsZero() && !f.From.IsZero() && !f.Until.After(f.From)) {
-		return Page{}, fmt.Errorf("%w: filter", ErrInvalid)
+	if err := f.validate(); err != nil {
+		return Page{}, err
 	}
-	if f.Actor != "" {
-		namespace, subject, _ := strings.Cut(f.Actor, "/")
-		if namespace == "" || subject == "" {
-			return Page{}, fmt.Errorf("%w: actor", ErrInvalid)
-		}
-	}
-	page := Page{Entries: make([]Entry, 0, f.Limit)}
 	ctx = db.Writer(ctx)
 	var lifecycle string
 	if f.Current {
@@ -197,51 +190,13 @@ func (j *Journal) read(ctx context.Context, f Filter, id int64) (Page, error) {
 			return Page{}, err
 		}
 		if lifecycle == "" {
-			return page, nil
+			return Page{Entries: []Entry{}}, nil
 		}
 	}
 
-	const chunk = 100
-scan:
-	for {
-		rows, err := j.headers(f, lifecycle, id).Limit(chunk).Get[eventRow](ctx)
-		if err != nil {
-			return Page{}, err
-		}
-		for _, r := range rows {
-			e := r.header()
-			f.Cursor = e.ID
-			// SQL equality can be accent- or case-insensitive. Never broaden
-			// an explicit tenant or actor restriction at the policy boundary.
-			if f.Scope != "" && e.Scope != f.Scope || f.Actor != "" && e.Actor.Namespace+"/"+e.Actor.Subject != f.Actor ||
-				f.Resource != "" && e.Resource != f.Resource || f.RecordID != "" && e.RecordID != f.RecordID ||
-				f.Kind != "" && e.Kind != f.Kind || f.Action != "" && e.Action != f.Action ||
-				f.Source != "" && e.Source != f.Source || f.Outcome != "" && e.Outcome != f.Outcome ||
-				f.GroupID != "" && e.GroupID != f.GroupID || f.Current && e.Lifecycle != lifecycle {
-				continue
-			}
-			err := j.cfg.Authorize(ctx, e)
-			if err == nil && f.Authorize != nil {
-				err = f.Authorize(ctx, e)
-			}
-			if errors.Is(err, ErrForbidden) {
-				continue
-			}
-			if err != nil {
-				return Page{}, err
-			}
-			if len(page.Entries) == f.Limit {
-				page.Next = page.Entries[len(page.Entries)-1].ID
-				break scan
-			}
-			if err := decode(r.Metadata, &e.Metadata); err != nil {
-				return Page{}, err
-			}
-			page.Entries = append(page.Entries, e)
-		}
-		if len(rows) < chunk {
-			break
-		}
+	page, err := j.readHeaders(ctx, f, lifecycle, id)
+	if err != nil {
+		return Page{}, err
 	}
 	if f.Snapshots {
 		if err := j.fillVersions(ctx, page.Entries); err != nil {
@@ -260,6 +215,75 @@ scan:
 		}
 	}
 	return page, nil
+}
+
+func (f Filter) validate() error {
+	if f.Limit < 1 || f.Limit > 100 || f.Cursor < 0 || (!f.Until.IsZero() && !f.From.IsZero() && !f.Until.After(f.From)) {
+		return fmt.Errorf("%w: filter", ErrInvalid)
+	}
+	if f.Actor != "" {
+		namespace, subject, _ := strings.Cut(f.Actor, "/")
+		if namespace == "" || subject == "" {
+			return fmt.Errorf("%w: actor", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// SQL equality can be accent- or case-insensitive. Recheck the original
+// strings before either policy sees a candidate event.
+func (f Filter) matches(e Entry, lifecycle string) bool {
+	if f.Current && e.Lifecycle != lifecycle {
+		return false
+	}
+	if f.Actor != "" && e.Actor.Namespace+"/"+e.Actor.Subject != f.Actor {
+		return false
+	}
+	match := func(want, got string) bool { return want == "" || want == got }
+	return match(f.Scope, e.Scope) && match(f.Resource, e.Resource) && match(f.RecordID, e.RecordID) &&
+		match(f.Kind, e.Kind) && match(f.Action, e.Action) && match(f.Source, e.Source) &&
+		match(f.Outcome, e.Outcome) && match(f.GroupID, e.GroupID)
+}
+
+// Advance the scan past every row, including denied rows. Expose a cursor
+// only when another authorized entry exists beyond the visible page.
+func (j *Journal) readHeaders(ctx context.Context, f Filter, lifecycle string, id int64) (Page, error) {
+	page := Page{Entries: make([]Entry, 0, f.Limit)}
+	const chunk = 100
+	for {
+		rows, err := j.headers(f, lifecycle, id).Limit(chunk).Get[eventRow](ctx)
+		if err != nil {
+			return Page{}, err
+		}
+		for _, r := range rows {
+			e := r.header()
+			f.Cursor = e.ID
+			if !f.matches(e, lifecycle) {
+				continue
+			}
+			err := j.cfg.Authorize(ctx, e)
+			if err == nil && f.Authorize != nil {
+				err = f.Authorize(ctx, e)
+			}
+			if errors.Is(err, ErrForbidden) {
+				continue
+			}
+			if err != nil {
+				return Page{}, err
+			}
+			if len(page.Entries) == f.Limit {
+				page.Next = page.Entries[len(page.Entries)-1].ID
+				return page, nil
+			}
+			if err := decode(r.Metadata, &e.Metadata); err != nil {
+				return Page{}, err
+			}
+			page.Entries = append(page.Entries, e)
+		}
+		if len(rows) < chunk {
+			return page, nil
+		}
+	}
 }
 
 // Find returns an authorized version or event from this subject's current

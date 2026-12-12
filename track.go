@@ -70,31 +70,31 @@ func scalar(a any) bool {
 	return false
 }
 
-// value converts named scalars to primitive values. Arbitrary model
-// MarshalJSON methods must not determine which data enters the log.
-func value(v reflect.Value) (any, error) {
+// scalarValue converts named scalars to primitive values. A nil pointer
+// represents a valid database NULL. Ignore any custom JSON marshaler.
+func scalarValue(v reflect.Value) (any, bool) {
 	for v.Kind() == reflect.Pointer {
 		if v.IsNil() {
-			return nil, nil
+			return nil, true
 		}
 		v = v.Elem()
 	}
-	switch v.Kind() {
-	case reflect.String:
-		return v.String(), nil
-	case reflect.Bool:
-		return v.Bool(), nil
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return v.Int(), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return v.Uint(), nil
-	case reflect.Float32, reflect.Float64:
-		return v.Float(), nil
+	switch {
+	case v.Kind() == reflect.String:
+		return v.String(), true
+	case v.Kind() == reflect.Bool:
+		return v.Bool(), true
+	case v.CanInt():
+		return v.Int(), true
+	case v.CanUint() && v.Kind() != reflect.Uintptr:
+		return v.Uint(), true
+	case v.CanFloat():
+		return v.Float(), true
 	}
 	if t, ok := v.Interface().(time.Time); ok {
-		return t.UTC(), nil
+		return t.UTC(), true
 	}
-	return nil, fmt.Errorf("%w: only scalar columns can be tracked", ErrInvalid)
+	return nil, false
 }
 
 type state struct {
@@ -123,36 +123,9 @@ func (t Tracker[T]) state(row T) (state, error) {
 	if len(t.fields) != 0 {
 		out.fields = make(map[string]any, len(t.fields))
 	}
-	for _, f := range db.Fields(v.Type()) {
-		key := f.Column
-		tracked := slices.Contains(t.fields, key)
-		needID := key == "id" && t.key == nil
-		needRevision := key == "revision" && t.revision == nil
-		if !tracked && !needID && !needRevision {
-			continue
-		}
-		column, err := v.FieldByIndexErr(f.Index)
-		if err != nil || !column.CanInterface() {
-			return state{}, fmt.Errorf("%w: unavailable column %s", ErrInvalid, key)
-		}
-		x, err := value(column)
-		if err != nil {
+	for _, field := range db.Fields(v.Type()) {
+		if err := t.captureColumn(&out, v, field); err != nil {
 			return state{}, err
-		}
-		if needID && x != nil {
-			out.id = fmt.Sprint(x)
-		}
-		if needRevision && x != nil {
-			out.rev = fmt.Sprint(x)
-		}
-		if tracked {
-			if slices.Contains(t.masked, key) {
-				if needID || needRevision {
-					return state{}, fmt.Errorf("%w: masked column %s supplies an event header", ErrInvalid, key)
-				}
-				x = redacted
-			}
-			out.fields[key] = x
 		}
 	}
 	if len(out.fields) != len(t.fields) || out.id == "" {
@@ -164,6 +137,41 @@ func (t Tracker[T]) state(row T) (state, error) {
 		}
 	}
 	return out, nil
+}
+
+func (t Tracker[T]) captureColumn(out *state, row reflect.Value, field db.Field) error {
+	key := field.Column
+	tracked := slices.Contains(t.fields, key)
+	needID := key == "id" && t.key == nil
+	needRevision := key == colRevision && t.revision == nil
+	if !tracked && !needID && !needRevision {
+		return nil
+	}
+	column, err := row.FieldByIndexErr(field.Index)
+	if err != nil || !column.CanInterface() {
+		return fmt.Errorf("%w: unavailable column %s", ErrInvalid, key)
+	}
+	x, ok := scalarValue(column)
+	if !ok {
+		return fmt.Errorf("%w: only scalar columns can be tracked", ErrInvalid)
+	}
+	if needID && x != nil {
+		out.id = fmt.Sprint(x)
+	}
+	if needRevision && x != nil {
+		out.rev = fmt.Sprint(x)
+	}
+	if !tracked {
+		return nil
+	}
+	if slices.Contains(t.masked, key) {
+		if needID || needRevision {
+			return fmt.Errorf("%w: masked column %s supplies an event header", ErrInvalid, key)
+		}
+		x = redacted
+	}
+	out.fields[key] = x
+	return nil
 }
 
 // Create records the first state of a newly inserted subject.

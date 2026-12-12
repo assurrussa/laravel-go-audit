@@ -5,12 +5,13 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/schema"
 
-	"github.com/assurrussa/laravel-go-audit"
+	audit "github.com/assurrussa/laravel-go-audit"
 )
 
 type Product struct {
@@ -101,7 +102,11 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("expected two entries, got %d", len(page.Entries))
 	}
 	for _, event := range page.Entries {
-		fmt.Printf("%s %s/%s price=%v\n", event.Kind, event.Actor.Namespace, event.Actor.Subject, event.After["price"])
+		_, err := fmt.Fprintf(os.Stdout, "%s %s/%s price=%v\n",
+			event.Kind, event.Actor.Namespace, event.Actor.Subject, event.After["price"])
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
