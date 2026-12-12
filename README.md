@@ -1,0 +1,90 @@
+# Laravel Go Audit
+
+Use `github.com/assurrussa/laravel-go-audit` to record application events and selected versions of database records. A site, HTTP API, CLI, queue worker and administrative panel can share a journal. The module imports Laravel Go v0.3.0 and the Go standard library. It requires Go 1.27.4.
+
+Run the [standalone SQLite example](examples/standalone/main.go) with `go run ./examples/standalone`. It installs migrations, inserts a product, changes its price and reads both versions. The journal keeps only the price. The application retains its private note.
+
+## Install and authorize
+
+Use a single immutable journal per table prefix. Supply a trusted actor resolver and a read policy. The following callbacks belong to the host application.
+
+```go
+import "github.com/assurrussa/laravel-go-audit"
+
+journal := audit.New(audit.Config{
+    ResolveActor: resolveVerifiedActor,
+    Authorize:    authorizeEvent,
+})
+migrations = append(migrations, journal.Migrations()...)
+```
+
+Register the migrations once in the Laravel application's migration list. Apply them to each writer database that should own a journal. The default tables are `audit_events` and `audit_versions`. Set `Config.Prefix` before migrating to replace `audit_`. Use a letter followed by up to 24 letters, numbers or underscores. A change of prefix requires an explicit data migration. Removing the integration leaves stored data intact.
+
+`ResolveActor(context.Context) (audit.Actor, error)` supplies a namespace, subject and kind from verified identity. Namespaces distinguish accounts with the same ID in different systems. Actor subjects can occupy up to 4096 UTF-8 bytes, scope strings up to 8192 and record IDs up to 65535. A trusted background job can provide its own service identity. Never take an actor, organization, action source or group ID directly from a submitted form.
+
+`Authorize(context.Context, audit.Entry) error` checks each event header. It must verify current subject access, any historical organization boundary in `Entry.Scope`, and permission to read the configured snapshots. Return `audit.ErrForbidden` to omit an event or another error to stop reading. Reads require this policy even when a caller supplies an additional filter. A nil read policy makes the journal write-only. The policy receives neither application metadata nor snapshot payloads.
+
+## Record a change
+
+Configure field names using Laravel database columns. `db.Fields` resolves snake case, embedded fields and explicit `db` tags. The default identity column is `id`, and `revision` is read when present. Use `Key`, `Revision` and `Scope` callbacks for application-specific identity and tenancy.
+
+```go
+orders := audit.Track[Order]("orders").
+    Fields("status", "total", "phone").
+    Mask("phone").
+    Scope(orderOrganization).
+    Source(audit.API)
+
+err := db.Transaction(ctx, func(tx context.Context) error {
+    before, err := loadOrderForUpdate(tx, id)
+    if err != nil {
+        return err
+    }
+    after, err := updateAndReloadOrder(tx, before, input)
+    if err != nil {
+        return err
+    }
+    return orders.Action("confirm").Record(tx, journal, before, after)
+})
+```
+
+The host owns business permissions, validation and the row lock. Use the same transaction context for the business write and the journal. Keep the original state intact, including any shared pointers, and reload the final stored state after hooks. Return the journal error to the transaction so a failure also rolls back the business mutation. For batch writes reuse one server-generated `Group` ID and call the tracker once per changed row.
+
+Call `Create(tx, journal, saved)` after insertion and `Delete(tx, journal, original)` after physical deletion. A new creation starts a new lifetime even when the database reuses an ID. For soft deletion and restoration use updates or the trusted `Append` API with distinct event names. Record the transitions at every entry point. Direct SQL and uninstrumented model writes are outside journal coverage.
+
+A tracker without `Fields` records event headers only. Masked fields are replaced before storage. The tracker rejects a mask on an automatically extracted ID or revision because its value would still appear in the event header. If these columns are sensitive, provide a safe public identifier or revision via the corresponding callback. Each version records the affected field names in `Entry.Masked`. Exclude those keys from restoration even if an application subsequently changes its masking policy. A literal display value alone cannot identify a masked field. Changes only to ignored fields or loaded relationships produce no event. If only hidden values differ, the tracker stores a header without a snapshot. A change of scope never copies the original organization's values into the destination's snapshot.
+
+Use `Journal.Append` only inside a trusted adapter with an explicit allowlist. Pass already projected values as `Before` and `After`. Scalar fields, maps and lists of projected values are supported. Whole structs, including request payloads and application models, are rejected. Nested collections should carry stable item IDs and positions. Only an active transaction may append versions or record mutations.
+
+## Audit other activity
+
+```go
+err := journal.Log(ctx,
+    audit.Event("order.exported").
+        Subject("orders", "1042").
+        Scope("organization/12").
+        Source(audit.CLI).
+        Metadata("format", "xlsx"),
+)
+```
+
+Use `audit.Event(audit.Viewed)` for optional views. Explicit activities do not create versions. Choose a separate event name and `Outcome(audit.Denied)` or `Outcome(audit.Failure)` when recording a denial or failure. Log it outside a rolled-back business transaction if the event should survive. Metadata accepts explicitly selected scalar values only. Keep secrets, request bodies and raw errors out of the journal.
+
+## Read and retain
+
+```go
+subject := audit.Subject("orders", "1042")
+page, err := journal.History(ctx, subject, audit.Limit(20))
+```
+
+History reads only the current lifetime. Continue with `audit.Cursor(page.Next)` when the cursor is nonzero. `Find(ctx, subject, eventID)` returns one authorized entry from that lifetime. Unknown and inaccessible events share `audit.ErrNotFound`. Snapshot numbers decode as `json.Number`.
+
+`List(ctx, audit.Filter{Actor: "users/15", Source: audit.API})` reads event headers and scalar metadata. `Snapshots` explicitly requests payloads. Other filters include resource, record ID, kind, action, outcome, group ID, scope and UTC time range. String filters are exact even on case-insensitive databases. From is inclusive and Until is exclusive. The page size defaults to 20 and is limited to 100. Both the configured policy and any narrower `Filter.Authorize` run before pagination. A general journal can contain older lifetimes and deleted objects. Use `Journal.IsCurrent` in the policy if the reader may only see active subjects. Enforce field-level restrictions before exposing data through an API.
+
+Retention defaults to unlimited. A trusted maintenance command can set `Config.Retention` and call `journal.Prune(ctx, 250)` until it returns zero, stopping on error. Each call permanently removes up to the requested number of expired headers and their snapshots together, with a maximum batch size of 500. If clocks disagree, a change marker may expire before an earlier event on the same record. Pruning keeps the marker until the earlier event also expires so that deleted records stay out of current history. No automatic scheduler or worker is installed.
+
+## Verification
+
+Run `make check` for race tests, an isolated consumer, vet, lint and formatting. The consumer requires Python 3 and the ordinary dependency cache populated by the preceding Go tests. It builds a temporary module archive, installs it through a local Go proxy in a clean module without replacements and verifies the standalone example. Its candidate version is local to the test.
+
+SQLite runs by default. Set `AUDIT_POSTGRES_URL` and `AUDIT_MYSQL_URL` to disposable databases for both SQL suites. Each run creates test tables with unique prefixes and uses the normal Laravel migration ledger.
