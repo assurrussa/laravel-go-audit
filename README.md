@@ -56,6 +56,31 @@ A tracker without `Fields` records event headers only. Masked fields are replace
 
 Use `Journal.Append` only inside a trusted adapter with an explicit allowlist. Pass already projected values as `Before` and `After`. Scalar fields, maps and lists of projected values are supported. Whole structs, including request payloads and application models, are rejected. Nested collections should carry stable item IDs and positions. Only an active transaction may append versions or record mutations.
 
+## Append several trusted entries
+
+Use `Journal.AppendMany` for a bulk command whose adapter already builds trusted `[]audit.Entry` projections. The same allowlists, actor resolution, snapshot rules and access policies as `Append` apply. Supply a shared, server-generated `GroupID` to link the changes in the journal. The host owns command deduplication.
+
+```go
+err := db.Transaction(ctx, func(tx context.Context) error {
+    // Lock, validate, update and reload the affected rows in this transaction.
+    entries, err := updatePricesAndProject(tx, prices)
+    if err != nil {
+        return err
+    }
+    return journal.AppendMany(tx, entries)
+})
+```
+
+A transaction is required even for an empty slice or activity-only batch. An empty slice executes no queries. Return any error to the enclosing transaction, including when an earlier portion has already reached the database. A second attempt needs fresh snapshots. No extra migration or worker is required.
+
+Each header is written in input order with its own generated ID and lifetime checks. Only version payloads are grouped. Each insert holds up to 100 versions (400 bound parameters) and targets at most 1 MiB of encoded snapshot and mask data. A larger individual version is written alone, subject to the same database limits as `Append`. For large commands the host can pass multiple bounded slices within one transaction.
+
+All versions are available when `AppendMany` returns successfully. Use `Append` for immediate visibility between entries, for example when an actor resolver reads a previous snapshot. Keep using the tracker when it owns field selection and change detection.
+
+### Measure the journal
+
+Run `go test -run '^$' -bench '^BenchmarkAppend$/.*/^1000$/^Update$/' -benchtime=21x -benchmem .` to compare the two methods for 1,000 updates with existing lifetimes. Use `-bench '^BenchmarkAppend$'` to include creations, larger payloads and other sizes. The SQL suites use the disposable databases described below. Each benchmark uses new prefixed tables and commits one transaction per operation. The listener counts completed queries, including transaction boundaries. The timings include the journal and commit, excluding input preparation, setup, business writes and queue delays.
+
 ## Audit other activity
 
 ```go

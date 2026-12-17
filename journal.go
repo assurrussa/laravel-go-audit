@@ -277,34 +277,34 @@ func maskFields(values map[string]any, keys []string) map[string]any {
 }
 
 // Project and encode the entire snapshot before inserting its event header.
-func versionValues(e Entry) (db.Values, error) {
+func versionValues(e Entry) (db.Values, int, error) {
 	for _, key := range e.Masked {
 		if key == "" || !validText(key) {
-			return nil, fmt.Errorf("%w: invalid mask key", ErrInvalid)
+			return nil, 0, fmt.Errorf("%w: invalid mask key", ErrInvalid)
 		}
 	}
 	before := maskFields(e.Before, e.Masked)
 	after := maskFields(e.After, e.Masked)
 	if !snapshot(before, 0) || !snapshot(after, 0) {
-		return nil, fmt.Errorf("%w: invalid snapshot key or projected value", ErrInvalid)
+		return nil, 0, fmt.Errorf("%w: invalid snapshot key or projected value", ErrInvalid)
 	}
 	maskedJSON, err := json.Marshal(e.Masked)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	beforeJSON, err := json.Marshal(before)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	afterJSON, err := json.Marshal(after)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	return db.Values{
 		"before_values": string(beforeJSON),
 		"after_values":  string(afterJSON),
 		"masked_keys":   string(maskedJSON),
-	}, nil
+	}, len(beforeJSON) + len(afterJSON) + len(maskedJSON), nil
 }
 
 // Append inserts a single trusted event. Versioned writes and record mutations
@@ -314,6 +314,10 @@ func (j *Journal) Append(ctx context.Context, e Entry) error {
 	if err := j.validate(); err != nil {
 		return err
 	}
+	return j.appendEntry(ctx, e, nil)
+}
+
+func (j *Journal) appendEntry(ctx context.Context, e Entry, batch *versionBatch) error {
 	versioned := e.Before != nil || e.After != nil
 	change := versioned || strings.HasPrefix(e.Kind, "record.") && e.Kind != Viewed
 	if change && !db.InTransaction(ctx) {
@@ -339,8 +343,9 @@ func (j *Journal) Append(ctx context.Context, e Entry) error {
 		return err
 	}
 	var version db.Values
+	var size int
 	if versioned {
-		version, err = versionValues(e)
+		version, size, err = versionValues(e)
 		if err != nil {
 			return err
 		}
@@ -368,5 +373,8 @@ func (j *Journal) Append(ctx context.Context, e Entry) error {
 		return err
 	}
 	version["event_id"] = id
+	if batch != nil {
+		return batch.add(ctx, version, size)
+	}
 	return db.Table(j.versions).Insert(ctx, version)
 }
