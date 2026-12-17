@@ -215,13 +215,14 @@ func TestAppendManyLimits(t *testing.T) {
 	}
 }
 
-func TestAppendManyCancellation(t *testing.T) {
+func TestAppendManyActorError(t *testing.T) {
 	ctx, _, c := local(t)
+	lookupErr := errors.New("actor lookup failed")
 	calls := 0
 	c.ResolveActor = func(ctx context.Context) (audit.Actor, error) {
 		calls++
 		if calls == 2 {
-			return audit.Actor{}, context.Canceled
+			return audit.Actor{}, lookupErr
 		}
 		return audit.Actor{Namespace: "staff", Subject: "8"}, ctx.Err()
 	}
@@ -230,8 +231,58 @@ func TestAppendManyCancellation(t *testing.T) {
 	err := db.Transaction(ctx, func(tx context.Context) error {
 		return j.AppendMany(tx, []audit.Entry{created, {Kind: "finished"}})
 	})
-	if !errors.Is(err, context.Canceled) || calls != 2 {
+	if !errors.Is(err, lookupErr) || calls != 2 {
 		t.Fatalf("actor resolution returned %v after %d calls", err, calls)
 	}
 	assertEmptyJournal(t, ctx, c)
+}
+
+func TestAppendManyCancellation(t *testing.T) {
+	for _, test := range backends {
+		t.Run(test.name, func(t *testing.T) {
+			var cancel context.CancelFunc
+			// Laravel calls the listener synchronously after successful SQL.
+			// Leave the transaction context live so we can inspect the first batch.
+			ctx, j, c := storage(t, test.driver, testURL(t, test.env), func(_ context.Context, q db.ExecutedQuery) {
+				if cancel != nil && strings.HasPrefix(q.SQL, "insert into") && strings.Contains(q.SQL, "_versions") {
+					cancel()
+				}
+			})
+			products := c.Prefix + "products"
+			_, err := db.Exec(ctx, "CREATE TABLE "+products+" (price INTEGER)")
+			check(t, err)
+			entries := make([]audit.Entry, 101)
+			for i := range entries {
+				entries[i] = audit.Entry{
+					Kind: audit.Created, Resource: "products", RecordID: strconv.Itoa(i), After: map[string]any{"price": 3},
+				}
+			}
+
+			var versions int
+			err = db.Transaction(ctx, func(tx context.Context) error {
+				if err := db.Table(products).Insert(tx, db.Values{"price": 3}); err != nil {
+					return err
+				}
+				child, stop := context.WithCancel(tx)
+				defer stop()
+				cancel = stop
+				writeErr := j.AppendMany(child, entries)
+				count, err := db.Table(c.Prefix + "versions").Count(tx)
+				if err != nil {
+					return err
+				}
+				versions = count
+				return writeErr
+			})
+			if !errors.Is(err, context.Canceled) || versions != 100 {
+				t.Fatalf("expected cancellation after 100 staged versions, got %d and %v", versions, err)
+			}
+			assertEmptyJournal(t, ctx, c)
+			n, err := db.Table(products).Count(ctx)
+			check(t, err)
+			if n != 0 {
+				t.Fatal("business write survived cancellation")
+			}
+		})
+	}
 }
