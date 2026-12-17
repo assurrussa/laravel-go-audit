@@ -286,3 +286,41 @@ func TestAppendManyCancellation(t *testing.T) {
 		})
 	}
 }
+
+// An empty batch never issues SQL. Only the transaction guard can reject a
+// context retained after the caller has committed or rolled back.
+func TestAppendManyRejectsEndedTransaction(t *testing.T) {
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx, j, cfg := fixture(t, backend.driver, testURL(t, backend.env))
+			rollback := errors.New("caller rollback")
+			for _, test := range []struct {
+				name string
+				stop error
+			}{{"commit", nil}, {"rollback", rollback}} {
+				t.Run(test.name, func(t *testing.T) {
+					var checkEnded func()
+					err := db.Transaction(ctx, func(tx context.Context) error {
+						if err := j.AppendMany(tx, nil); err != nil {
+							return err
+						}
+						checkEnded = func() {
+							if err := j.AppendMany(tx, nil); !errors.Is(err, audit.ErrTransaction) {
+								t.Errorf("empty batch on ended transaction: %v", err)
+							}
+							if err := j.AppendMany(tx, []audit.Entry{{Kind: "finished"}}); !errors.Is(err, audit.ErrTransaction) {
+								t.Errorf("nonempty batch on ended transaction: %v", err)
+							}
+						}
+						return test.stop
+					})
+					if !errors.Is(err, test.stop) {
+						t.Fatalf("ending transaction: %v", err)
+					}
+					checkEnded()
+					assertEmptyJournal(t, ctx, cfg)
+				})
+			}
+		})
+	}
+}
