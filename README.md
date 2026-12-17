@@ -1,10 +1,16 @@
 # Laravel Go Audit
 
-Use `github.com/assurrussa/laravel-go-audit` to record application events and selected versions of database records. A site, HTTP API, CLI, queue worker and administrative panel can share a journal. The module imports Laravel Go v0.3.0 and the Go standard library. It requires Go 1.27.4.
+Use `github.com/assurrussa/laravel-go-audit` to record application events and selected versions of database records. A site, HTTP API, CLI, queue worker and administrative panel can share a journal. The module requires Go 1.27.4 or newer and Laravel Go v0.4.0 or newer.
 
 Run the [standalone SQLite example](examples/standalone/main.go) with `go run ./examples/standalone`. It installs migrations, inserts a product, changes its price and reads both versions. The journal keeps only the price. The application retains its private note.
 
 ## Install and authorize
+
+```sh
+go get github.com/assurrussa/laravel-go-audit@v0.1.0
+```
+
+Applications upgrading from Laravel Go v0.3.0 should review the [Laravel Go v0.4.0 upgrade guide](https://github.com/laravel/go-framework/blob/v0.4.0/docs/upgrade.md#v0-4-0). The framework now [detects completed transactions](https://github.com/laravel/go-framework/commit/b8c32fdda8a7bcb80f16455e2a28aeb91460c5c4). Existing journal tables and the Audit API are unchanged.
 
 Use a single immutable journal per table prefix. Supply a trusted actor resolver and a read policy. The following callbacks belong to the host application.
 
@@ -71,7 +77,7 @@ err := db.Transaction(ctx, func(tx context.Context) error {
 })
 ```
 
-A transaction is required even for an empty slice or activity-only batch. An empty slice executes no queries. Return any error to the enclosing transaction, including when an earlier portion has already reached the database. A second attempt needs fresh snapshots. No extra migration or worker is required.
+An active transaction is required even for an empty slice or activity-only batch. After commit or rollback, reusing its context returns `audit.ErrTransaction`. This also applies to an empty slice, which executes no queries. Return any error to the enclosing transaction, including when an earlier portion has already reached the database. A second attempt needs fresh snapshots. No extra migration or worker is required.
 
 Each header is written in input order with its own generated ID and lifetime checks. Only version payloads are grouped. Each insert holds up to 100 versions (400 bound parameters) and targets at most 1 MiB of encoded snapshot and mask data. A larger individual version is written alone, subject to the same database limits as `Append`. For large commands the host can pass multiple bounded slices within one transaction.
 
