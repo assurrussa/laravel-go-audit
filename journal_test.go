@@ -28,10 +28,10 @@ type order struct {
 	Revision int64
 }
 
-func check(t *testing.T, err error) {
-	t.Helper()
+func check(tb testing.TB, err error) {
+	tb.Helper()
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 }
 
@@ -55,23 +55,28 @@ func config() audit.Config {
 
 func fixture(t *testing.T, driver db.Driver, url string) (context.Context, *audit.Journal, audit.Config) {
 	t.Helper()
+	return storage(t, driver, url, nil)
+}
+
+func storage(tb testing.TB, driver db.Driver, url string, listener db.Listener) (context.Context, *audit.Journal, audit.Config) {
+	tb.Helper()
 	c := config()
 	j := audit.New(c)
-	conn, err := db.Open(db.Config{URL: url, MaxConnections: 3}, driver)
-	check(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
-	ctx := conn.Context(t.Context())
+	conn, err := db.Open(db.Config{URL: url, MaxConnections: 3, Listener: listener}, driver)
+	check(tb, err)
+	tb.Cleanup(func() { _ = conn.Close() })
+	ctx := conn.Context(tb.Context())
 	migrations := j.Migrations()
 	m := db.Migrator{DB: conn, Migrations: migrations[:1]}
 	_, err = m.Migrate(ctx)
-	check(t, err)
+	check(tb, err)
 	m.Migrations = migrations
 	_, err = m.Migrate(ctx)
-	check(t, err)
+	check(tb, err)
 	count, err := m.Migrate(ctx)
-	check(t, err)
+	check(tb, err)
 	if count != 0 {
-		t.Fatalf("rerun applied %d migrations", count)
+		tb.Fatalf("rerun applied %d migrations", count)
 	}
 	return ctx, j, c
 }
@@ -81,22 +86,31 @@ func local(t *testing.T) (context.Context, *audit.Journal, audit.Config) {
 	return fixture(t, sqlite.Driver, "sqlite:"+filepath.Join(t.TempDir(), "audit.sqlite"))
 }
 
+var backends = []struct {
+	name, env string
+	driver    db.Driver
+}{
+	{"SQLite", "", sqlite.Driver},
+	{"PostgreSQL", "AUDIT_POSTGRES_URL", postgres.Driver},
+	{"MySQL", "AUDIT_MYSQL_URL", mysql.Driver},
+}
+
+func testURL(tb testing.TB, env string) string {
+	tb.Helper()
+	if env == "" {
+		return "sqlite:" + filepath.Join(tb.TempDir(), "test.sqlite")
+	}
+	dsn := os.Getenv(env)
+	if dsn == "" {
+		tb.Skip("set " + env + " to a disposable database")
+	}
+	return dsn
+}
+
 func TestStorage(t *testing.T) {
-	for _, test := range []struct {
-		name, env string
-		driver    db.Driver
-	}{
-		{"SQLite", "", sqlite.Driver},
-		{"PostgreSQL", "AUDIT_POSTGRES_URL", postgres.Driver},
-		{"MySQL", "AUDIT_MYSQL_URL", mysql.Driver},
-	} {
+	for _, test := range backends {
 		t.Run(test.name, func(t *testing.T) {
-			dsn := os.Getenv(test.env)
-			if test.env == "" {
-				dsn = "sqlite:" + filepath.Join(t.TempDir(), "test.sqlite")
-			} else if dsn == "" {
-				t.Skip("set " + test.env + " to a disposable database")
-			}
+			dsn := testURL(t, test.env)
 			ctx, j, c := fixture(t, test.driver, dsn)
 			checkPruneHonorsSubjectOrder(t, ctx, j, c)
 			checkLongIDsAndMasking(t, ctx, j, c)
